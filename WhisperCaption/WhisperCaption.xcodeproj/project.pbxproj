@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		340632A72FB75EC300734835 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = 34062FA000000000DE000003 /* WhisperKit */; };
+		9A0010000000000000000001 = {isa = PBXBuildFile; productRef = 9A0030000000000000000001; };
+		9A0010000000000000000002 = {isa = PBXBuildFile; productRef = 9A0030000000000000000002; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -58,6 +60,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				340632A72FB75EC300734835 /* WhisperKit in Frameworks */,
+				9A0010000000000000000002,
+				9A0010000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -127,6 +131,8 @@
 			);
 			name = WhisperCaption;
 			packageProductDependencies = (
+				9A0030000000000000000002,
+				9A0030000000000000000001,
 				34062FA000000000DE000003 /* WhisperKit */,
 			);
 			productName = WhisperCaption;
@@ -212,6 +218,8 @@
 			mainGroup = 34062F672FB7291C00734835;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				9A0020000000000000000002,
+				9A0020000000000000000001,
 				34062FA000000000DE000002 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -603,6 +611,8 @@
 		};
 /* End XCConfigurationList section */
 
+		9A0020000000000000000001 = {isa = XCLocalSwiftPackageReference; relativePath = ../Packages/WhisperLANCore; };
+		9A0020000000000000000002 = {isa = XCLocalSwiftPackageReference; relativePath = ../Packages/WhisperLANTransport; };
 /* Begin XCRemoteSwiftPackageReference section */
 		34062FA000000000DE000002 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -620,6 +630,8 @@
 			package = 34062FA000000000DE000002 /* XCRemoteSwiftPackageReference "argmax-oss-swift" */;
 			productName = WhisperKit;
 		};
+		9A0030000000000000000001 = {isa = XCSwiftPackageProductDependency; package = 9A0020000000000000000001; productName = WhisperLANCore; };
+		9A0030000000000000000002 = {isa = XCSwiftPackageProductDependency; package = 9A0020000000000000000002; productName = WhisperLANTransport; };
 /* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 34062F682FB7291C00734835 /* Project object */;

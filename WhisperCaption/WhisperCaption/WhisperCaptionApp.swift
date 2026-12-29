@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import OSLog
+import WhisperLANTransport
 
 /// The `NSApplicationDelegate` owns every app-wide singleton. Living
 /// here (rather than `@State` on the `App` struct) means initialisation
@@ -91,11 +92,34 @@ final class WhisperCaptionAppDelegate: NSObject, NSApplicationDelegate {
         bootstrap()
     }
 
+    /// Keep the listener independent of whether the settings window has rendered.
+    /// Only the saved opt-in starts it; opening a view must not override manual Stop.
+    private func observeIPhoneServiceSetting() {
+        let enabled = withObservationTracking {
+            settings.useIPhoneForTranscription
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.observeIPhoneServiceSetting()
+            }
+        }
+        let coordinator = RemoteInferenceCoordinator.shared
+        if enabled {
+            coordinator.hub.start(host: RemoteInferenceCoordinator.defaultHost)
+        } else {
+            coordinator.hub.stop()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        RemoteInferenceCoordinator.shared.hub.stop()
+    }
+
     private func bootstrap() {
         // Wire CaptionStream to its sibling singletons before any UI
         // observes it, so the very first render sees a fully-attached
         // stream.
         stream.attach(settings: settings, history: history)
+        observeIPhoneServiceSetting()
 
         sharingDefender   = WindowSharingDefender(store: settings)
         levelController   = WindowLevelController(store: settings)

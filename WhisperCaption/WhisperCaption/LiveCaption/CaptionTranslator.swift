@@ -3,6 +3,8 @@ import OSLog
 import Observation
 import SwiftUI
 import Translation
+import WhisperLANTransport
+import WhisperLANCore
 
 /// Auto-translates SYSTEM-side captions through Apple's on-device
 /// Translation framework when the user has opted in via Settings →
@@ -83,12 +85,21 @@ final class CaptionTranslator {
     /// translation lands (or permanently fails).
     @ObservationIgnored private var pendingManual: [UUID: Language] = [:]
 
-    init(stream: CaptionStream, settings: SettingsStore) {
+    @ObservationIgnored private let remoteTranslate: (String, String, String, WhisperLANCore.AudioSource, UUID) async throws -> PhoneTranslation
+    init(stream: CaptionStream, settings: SettingsStore,
+         remoteTranslate: @escaping (String, String, String, WhisperLANCore.AudioSource, UUID) async throws -> PhoneTranslation = { text, source, target, audioSource, captionID in
+             try await RemoteInferenceCoordinator.shared.hub.translate(text: text, source: source, target: target, audioSource: audioSource, captionID: captionID)
+         }) {
+        self.remoteTranslate = remoteTranslate
         self.stream = stream
         self.settings = settings
         recomputeConfigurations()
         observeSettings()
     }
+
+    @ObservationIgnored private var remoteTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteTranslated: [UUID: String] = [:]
+    @ObservationIgnored private var remoteFailures: [UUID: Date] = [:]
 
     // MARK: - Configuration
 
@@ -111,6 +122,20 @@ final class CaptionTranslator {
             return
         }
 
+        if settings.useIPhoneForTranscription {
+            configurations = [:] // Unmount every Mac TranslationSession, including manual sessions.
+            if remoteTask == nil {
+                remoteTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        guard await self?.translateNextRemote() == true else { return }
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    }
+                }
+            }
+            return
+        }
+        remoteTask?.cancel(); remoteTask = nil
+        remoteTranslated.removeAll(); remoteFailures.removeAll()
         let target = settings.translationTargetLanguage
         let targetLocale = Locale.Language(identifier: target.bcp47)
 
@@ -144,6 +169,7 @@ final class CaptionTranslator {
     private func observeSettings() {
         withObservationTracking { [weak self] in
             guard let self, let settings = self.settings else { return }
+            _ = settings.useIPhoneForTranscription
             _ = settings.translationEnabled
             _ = settings.translationTargetLanguage
             _ = self.stream?.languages.selectedLanguages
@@ -170,6 +196,7 @@ final class CaptionTranslator {
     /// caption is a valid use case (target language changed since the last
     /// translation) — the old text stays visible until the new one lands.
     func requestManualTranslation(captionID: UUID, sourceLanguage: Language) {
+        remoteTranslated.removeValue(forKey: captionID); remoteFailures.removeValue(forKey: captionID)
         pendingManual[captionID] = sourceLanguage
         permanentlyFailed.remove(captionID)
         recomputeConfigurations()
@@ -195,7 +222,7 @@ final class CaptionTranslator {
     ///     source`, system side only, only while `translationEnabled` is on,
     ///     skip captions already translated to the current target.
     private func pending(for source: Language) -> [Caption] {
-        guard let stream, let settings else { return [] }
+        guard let stream, let settings, !settings.useIPhoneForTranscription else { return [] }
         let target = settings.translationTargetLanguage
 
         return stream.captions.filter { cap in
@@ -227,6 +254,50 @@ final class CaptionTranslator {
     /// interim chunks produce unstable single-char results that flicker.
     private static let minInterimChars = 4
 
+    /// Bounded recent-caption scan; no local TranslationSession and no queue of stale drafts.
+    private func translateNextRemote() async -> Bool {
+        guard let settings, let stream, settings.useIPhoneForTranscription else { return false }
+        let target = settings.translationTargetLanguage
+        let recent = Array(stream.captions.suffix(64))
+        let recentIDs = Set(recent.map(\.id))
+        let candidates = recent + (pendingManual.isEmpty ? [] : stream.captions.filter { pendingManual[$0.id] != nil && !recentIDs.contains($0.id) })
+        // Manual first, then final, then newest draft. Only one network job is in flight.
+        let work = candidates.filter { cap in
+            let source = pendingManual[cap.id] ?? cap.language
+            guard let source, source != target, !cap.text.isEmpty,
+                  pendingManual[cap.id] != nil || (settings.translationEnabled && cap.source == .system),
+                  cap.isFinal || cap.text.count >= Self.minInterimChars,
+                  remoteFailures[cap.id].map({ Date().timeIntervalSince($0) >= 5 }) ?? true else { return false }
+            let key = target.bcp47 + "|" + cap.text
+            return remoteTranslated[cap.id] != key && !(cap.isFinal && cap.translation != nil && cap.translationLanguage == target && pendingManual[cap.id] == nil)
+        }.sorted { a, b in
+            if (pendingManual[a.id] != nil) != (pendingManual[b.id] != nil) { return pendingManual[a.id] != nil }
+            if a.isFinal != b.isFinal { return a.isFinal }
+            return a.updatedAt > b.updatedAt
+        }
+        if let cap = work.first, let source = pendingManual[cap.id] ?? cap.language {
+            do {
+                let result = try await remoteTranslate(cap.text, source.bcp47, target.bcp47, cap.source == .system ? .system : .microphone, cap.id)
+                try Task.checkCancellation()
+                guard settings.useIPhoneForTranscription else { return false }
+                if settings.translationTargetLanguage == target {
+                    stream.setTranslation(result.translated, sourceText: result.original, language: target, forCaptionID: cap.id)
+                    remoteTranslated[cap.id] = target.bcp47 + "|" + result.original
+                    if stream.captions.first(where: { $0.id == cap.id })?.text == result.original {
+                        pendingManual.removeValue(forKey: cap.id)
+                    }
+                }
+            } catch {
+                if Task.isCancelled { return false }
+                remoteFailures[cap.id] = Date()
+            }
+            let retained = Set(stream.captions.suffix(64).map(\.id)).union(pendingManual.keys)
+            remoteTranslated = remoteTranslated.filter { retained.contains($0.key) }
+            remoteFailures = remoteFailures.filter { retained.contains($0.key) }
+        }
+        return true
+    }
+
     // MARK: - Run loop
 
     /// Driven by a `.translationTask` modifier for one specific source
@@ -239,6 +310,7 @@ final class CaptionTranslator {
         log.info("session opened: \(source.rawValue, privacy: .public) → \(target.rawValue, privacy: .public)")
 
         while !Task.isCancelled {
+            guard !settings.useIPhoneForTranscription else { return }
             let work = pending(for: source)
             if work.isEmpty {
                 try? await Task.sleep(nanoseconds: 250_000_000) // 250 ms
@@ -255,6 +327,7 @@ final class CaptionTranslator {
                 do {
                     let captureText = cap.text
                     let response = try await session.translate(captureText)
+                    guard !settings.useIPhoneForTranscription else { inFlight.remove(cap.id); return }
                     let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !translated.isEmpty {
                         // Hand the source text we actually translated back

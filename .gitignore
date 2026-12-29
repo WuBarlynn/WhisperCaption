@@ -31,7 +31,10 @@ DerivedData/
 # ===== SwiftPM =====
 .build/
 .swiftpm/
-Packages/
+/Packages/*
+!/Packages/WhisperLANCore/
+!/Packages/WhisperLANTransport/
+!/Packages/SharedFiles.sha256
 
 # Package.resolved is checked in — pins exact versions for reproducible builds
 
@@ -59,3 +62,21 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Local artifacts and logs
+/dist/
+
+# Local history and build records can contain machine-specific information.
+/Docs/Local/
+*.log
+*.mobileprovision
+*.p12
+*.p8
+*.pem
+*.mlmodelc/
+*.mlpackage/
+*.mlmodel
+*.safetensors
+*.bin
+.env
+.env.*

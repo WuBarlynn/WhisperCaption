@@ -85,6 +85,9 @@ final class CaptionStream {
 
     /// Normaliser between engine output and `applyCaption`. Reset on stop.
     private let bubbleSplitter = BubbleSplitter()
+    // Remote drafts stay replaceable until final; never split/finalize or persist speculative words.
+    private var remoteDrafts: [CaptionSource: UUID] = [:]
+    private var suppressedRemoteDrafts: [CaptionSource: UUID] = [:]
 
     private var startedAt: Date?
 
@@ -121,6 +124,8 @@ final class CaptionStream {
         self.routing = AudioRoutingSettings()
     }
 
+    private let remote = RemoteInferenceCoordinator.shared
+
     // MARK: - Public API
 
     func toggle() async {
@@ -138,6 +143,7 @@ final class CaptionStream {
         // (user pauses to re-read, then resumes and loses context).
         // Snapshot the mic flag at start time so toggling the setting
         // mid-session doesn't half-tear-down the running pipeline.
+        let usePhone = settingsStore?.useIPhoneForTranscription ?? false
         let captureMic = settingsStore?.captureMicrophone ?? true
         // Reset the unused side of the UI to a clean zero so the meter
         // doesn't show a stale level from a previous session.
@@ -183,7 +189,7 @@ final class CaptionStream {
         let modelFolder: URL? = settingsStore?.whisperModelFolderURL
         let tokenizerFolder: URL? = settingsStore?.whisperTokenizerFolderURL
 
-        if engineKind == .whisper {
+        if !usePhone && engineKind == .whisper {
             guard let folder = modelFolder else {
                 state = .error("WhisperKit is selected but no model folder is configured. Open Settings → Speech Recognition and choose a model folder.")
                 return
@@ -205,7 +211,18 @@ final class CaptionStream {
             return (micEng, systemEng)
         }()
 
+        if usePhone {
+            remote.onFailure = { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    guard let self, self.state.isRunning else { return }
+                    await self.stop(); self.state = .error(reason)
+                }
+            }
+            do { try await remote.start(microphone: captureMic) }
+            catch { state = .error("iPhone is not ready. Enable its connection, load an English model, and retry. " + error.localizedDescription); return }
+        }
         let makeEngine: (CaptionSource) -> (any TranscriptionEngine)? = { source in
+            if usePhone { return self.remote.makeEngine(source: source) }
             switch engineKind {
             case .whisper:
                 guard let folder = modelFolder else { return nil }
@@ -248,6 +265,7 @@ final class CaptionStream {
         self.systemEngine = systemEngine
 
         let loadingMessage: String = {
+            if usePhone { return "Connecting to iPhone…" }
             switch engineKind {
             case .whisper:    return "Loading \(model.displayName)…"
             case .deepgram:   return "Connecting to Deepgram…"
@@ -261,6 +279,7 @@ final class CaptionStream {
             async let systemLoad: Void = systemEngine.prepare()
             _ = await (micLoad, systemLoad)
             if case .failed(let m) = await micEngine.loadStateSnapshot() {
+                if usePhone { await teardown() }
                 state = .error(m)
                 return
             }
@@ -268,14 +287,24 @@ final class CaptionStream {
             await systemEngine.prepare()
         }
         if case .failed(let m) = await systemEngine.loadStateSnapshot() {
+            if usePhone { await teardown() }
             state = .error(m)
             return
         }
 
         // 3) Capture
         state = .starting
-        let mic: MicCapture? = captureMic ? MicCapture() : nil
-        let system = SystemCapture()
+        var overflow: (@Sendable () -> Void)?
+        if usePhone {
+            overflow = { [weak self] in
+                Task<Void, Never> { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.remote.abort("Audio capture queue is full. Please reconnect and restart.")
+                }
+            }
+        }
+        let mic: MicCapture? = captureMic ? MicCapture(onOverflow: overflow) : nil
+        let system = SystemCapture(onOverflow: overflow)
         mic?.setPreferredInput(uid: routing.preferredMicUID)
         system.setPreferredOutput(uid: routing.preferredOutputUID)
         self.micCapture = mic
@@ -299,6 +328,9 @@ final class CaptionStream {
             return
         }
 
+        if usePhone, let failure = remote.failure {
+            await teardown(); state = .error(failure); return
+        }
         startPumps(mic: mic, system: system, micEngine: micEngine, systemEngine: systemEngine)
 
         let now = Date()
@@ -328,6 +360,9 @@ final class CaptionStream {
         micPump = nil
         systemPump = nil
 
+        if let engine = micEngine as? RemoteWhisperEngine { await engine.flushAudio() }
+        if let engine = systemEngine as? RemoteWhisperEngine { await engine.flushAudio() }
+        let remoteError = await remote.finish()
         await micEngine?.close()
         await systemEngine?.close()
 
@@ -342,7 +377,7 @@ final class CaptionStream {
         systemEngine = nil
 
         startedAt = nil
-        state = .idle
+        state = remoteError.map { .error($0) } ?? .idle
         log.info("caption stream stopped")
 
         // Re-prime the Whisper engines (if still configured) so the next
@@ -397,6 +432,7 @@ final class CaptionStream {
     /// punctuation mark in the conversation gives a clean
     /// "before / image / after" timeline.
     func appendScreenshot(pngData: Data, label: String) {
+        discardRemoteDrafts()
         finalizeLiveBubbles()
 
         // Tell the running engines to drop their pending-audio buffer
@@ -507,6 +543,7 @@ final class CaptionStream {
                 log.warning("delete screenshot \(filename, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+        if remoteDrafts[cap.source] == id { suppressedRemoteDrafts[cap.source] = id }
         captions.remove(at: idx)
         markDirty()
     }
@@ -582,7 +619,7 @@ final class CaptionStream {
     /// debounce since this call already wrote the latest state.
     func flushNow() {
         guard let history else { return }
-        activeSession.captions = captions
+        activeSession.captions = captions.filter { !remoteDrafts.values.contains($0.id) }
         activeSession.updatedAt = Date()
         history.save(activeSession)
         autosaveTask?.cancel()
@@ -602,6 +639,7 @@ final class CaptionStream {
                 for await event in mic.events {
                     switch event {
                     case .samples(let s, let rms):
+                        mic.consumeQueuedAudio(s.count)
                         self.updateMicLevel(rms)
                         await micEngine.ingest(s)
                     case .error(let e):
@@ -613,18 +651,16 @@ final class CaptionStream {
             micCaptionPump = Task { [weak self] in
                 for await caption in micEngine.captions {
                     guard let self else { return }
-                    let config = self.currentSplitterConfig()
-                    let outputs = self.bubbleSplitter.process(caption, config: config)
-                    for c in outputs {
-                        self.applyCaption(c)
-                    }
+                    self.receiveEngineCaption(caption, remote: micEngine is RemoteWhisperEngine)
                 }
+                if micEngine is RemoteWhisperEngine { self?.discardRemoteDraft(source: .microphone) }
             }
         }
         systemPump = Task {
             for await event in system.events {
                 switch event {
                 case .samples(let s, let rms):
+                    system.consumeQueuedAudio(s.count)
                     self.updateSystemLevel(rms)
                     await systemEngine.ingest(s)
                 case .error(let e):
@@ -636,15 +672,43 @@ final class CaptionStream {
         systemCaptionPump = Task { [weak self] in
             for await caption in systemEngine.captions {
                 guard let self else { return }
-                let config = self.currentSplitterConfig()
-                let outputs = self.bubbleSplitter.process(caption, config: config)
-                for c in outputs {
-                    self.applyCaption(c)
-                }
+                self.receiveEngineCaption(caption, remote: systemEngine is RemoteWhisperEngine)
             }
+            if systemEngine is RemoteWhisperEngine { self?.discardRemoteDraft(source: .system) }
         }
 
         startBubbleSilenceTask()
+    }
+
+    /// Only remote interim text uses this draft path; original engine behavior is unchanged.
+    func receiveEngineCaption(_ caption: Caption, remote: Bool) {
+        if remote {
+            if suppressedRemoteDrafts[caption.source] == caption.id { return }
+            suppressedRemoteDrafts[caption.source] = nil
+            if caption.isFinal {
+                discardRemoteDraft(source: caption.source)
+            } else {
+                if let old = remoteDrafts[caption.source], old != caption.id {
+                    captions.removeAll { $0.id == old }
+                }
+                remoteDrafts[caption.source] = caption.id
+                if caption.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    captions.removeAll { $0.id == caption.id }; markDirty()
+                } else { applyCaption(caption) }
+                return
+            }
+        }
+        for output in bubbleSplitter.process(caption, config: currentSplitterConfig()) { applyCaption(output) }
+    }
+
+    func discardRemoteDraft(source: CaptionSource) {
+        guard let id = remoteDrafts.removeValue(forKey: source) else { return }
+        suppressedRemoteDrafts[source] = id
+        captions.removeAll { $0.id == id }; markDirty()
+    }
+
+    private func discardRemoteDrafts() {
+        for source in [CaptionSource.system, .microphone] { discardRemoteDraft(source: source) }
     }
 
     private func currentSplitterConfig() -> BubbleSplitter.Config {
@@ -739,6 +803,7 @@ final class CaptionStream {
     }
 
     private func flagError(_ message: String) {
+        if remote.isActive { Task { await remote.abort(message) } }
         log.error("\(message, privacy: .public)")
     }
 
@@ -753,6 +818,7 @@ final class CaptionStream {
     }
 
     private func teardown() async {
+        await remote.abort("Capture stopped before startup completed.")
         bubbleSilenceTask?.cancel()
         bubbleSilenceTask = nil
         bubbleSplitter.resetAll()
@@ -774,6 +840,7 @@ final class CaptionStream {
     /// (no preload to do).
     private func currentWhisperConfigKey(captureMic: Bool) -> WhisperConfigKey? {
         guard let s = settingsStore,
+              !s.useIPhoneForTranscription,
               s.transcriptionEngine == .whisper,
               let folder = s.whisperModelFolderURL else { return nil }
         return WhisperConfigKey(
@@ -895,6 +962,7 @@ final class CaptionStream {
     private func observeEngineSettingChanges() {
         withObservationTracking { [weak self] in
             guard let self, let s = self.settingsStore else { return }
+            _ = s.useIPhoneForTranscription
             _ = s.transcriptionEngine
             _ = s.whisperModel
             _ = s.whisperModelFolderPath

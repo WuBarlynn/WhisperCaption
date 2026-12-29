@@ -131,8 +131,7 @@ codesign -dvvv "$APP_PATH" 2>&1 \
   | grep -E '^(Identifier|Authority|TeamIdentifier)'
 echo "------------------------------------------------------------------------"
 echo
-echo "Review the Authority lines above. They must show the brand identity"
-echo "(albond.dev@proton.me) and NOT any personal Apple ID."
+echo "Review the signing identity and TeamIdentifier for this distribution before publishing."
 echo
 
 # ---- 5. Generate themed DMG background (graceful fallback if Pillow missing) ----

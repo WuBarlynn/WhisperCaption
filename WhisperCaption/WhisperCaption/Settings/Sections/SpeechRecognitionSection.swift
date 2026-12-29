@@ -16,6 +16,8 @@ struct SpeechRecognitionSection: View {
         @Bindable var store = store
 
         SectionShell(descriptor: descriptor) {
+            IPhoneSettingsCard()
+            if !store.useIPhoneForTranscription {
 
             SettingsCard(
                 title: "Engine",
@@ -65,6 +67,7 @@ struct SpeechRecognitionSection: View {
             LanguageCard(stream: stream, engine: store.transcriptionEngine)
 
             VocabularyHintCard()
+            }
         }
         .sheet(isPresented: $showRecommendedModels) {
             RecommendedModelsSheet(isPresented: $showRecommendedModels)

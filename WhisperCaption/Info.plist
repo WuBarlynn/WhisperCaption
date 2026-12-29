@@ -4,5 +4,11 @@
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>WhisperCaption captures audio from other apps (e.g. video calls and videos you watch) so it can transcribe the other side of the conversation.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_wlcap-mac._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect your paired iPhone to transcribe system and microphone audio on your local network.</string>
 </dict>
 </plist>

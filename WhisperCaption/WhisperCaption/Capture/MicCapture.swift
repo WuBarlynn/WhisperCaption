@@ -33,9 +33,13 @@ nonisolated final class MicCapture: @unchecked Sendable {
 
     let events: AsyncStream<MicCaptureEvent>
 
-    init() {
+    private let audioBudget: CaptureAudioBudget?
+    private let onOverflow: (@Sendable () -> Void)?
+    init(onOverflow: (@Sendable () -> Void)? = nil) {
+        self.onOverflow = onOverflow
+        self.audioBudget = onOverflow == nil ? nil : CaptureAudioBudget()
         var localContinuation: AsyncStream<MicCaptureEvent>.Continuation!
-        self.events = AsyncStream(MicCaptureEvent.self, bufferingPolicy: .unbounded) { c in
+        self.events = AsyncStream(MicCaptureEvent.self, bufferingPolicy: onOverflow == nil ? .unbounded : .bufferingOldest(32000)) { c in
             localContinuation = c
         }
         self.continuation = localContinuation
@@ -47,6 +51,12 @@ nonisolated final class MicCapture: @unchecked Sendable {
 
     func setPreferredInput(uid: String?) {
         stateQueue.sync { self.preferredInputUID = uid }
+    }
+
+    func consumeQueuedAudio(_ count: Int) { audioBudget?.consume(count) }
+    private func reportOverflow() {
+        guard audioBudget?.shouldNotifyFailure() == true else { return }
+        continuation?.finish(); onOverflow?()
     }
 
     func start() throws {
@@ -217,7 +227,14 @@ nonisolated final class MicCapture: @unchecked Sendable {
         } else if emitCount % 100 == 0 {
             log.info("mic emit tick: count=\(self.emitCount) rms=\(rms)")
         }
-        continuation?.yield(.samples(samples, rms: rms))
+        // Credit is returned by the pump before awaiting the network. At most two seconds
+        // remain queued, regardless of the audio device's callback block size.
+        if let audioBudget, !audioBudget.retain(samples.count) {
+            reportOverflow(); return
+        }
+        if case .dropped = continuation?.yield(.samples(samples, rms: rms)) {
+            reportOverflow()
+        }
     }
 
     private func computeRMS(_ samples: [Float]) -> Float {

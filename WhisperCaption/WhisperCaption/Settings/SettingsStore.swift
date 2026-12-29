@@ -287,6 +287,9 @@ final class SettingsStore {
     }
 
     /// Which speech-to-text backend to use for the next session.
+    var useIPhoneForTranscription: Bool {
+        didSet { UserDefaults.standard.set(useIPhoneForTranscription, forKey: "WhisperCaption.settings.useIPhoneForTranscription") }
+    }
     var transcriptionEngine: TranscriptionEngineKind {
         didSet {
             UserDefaults.standard.set(transcriptionEngine.rawValue, forKey: Keys.transcriptionEngine)
@@ -613,6 +616,7 @@ final class SettingsStore {
         self.deepgramAPIKey  = KeychainStore.read(account: Keys.deepgramAPIKey)
         self.elevenLabsAPIKey = KeychainStore.read(account: Keys.elevenLabsAPIKey)
 
+        self.useIPhoneForTranscription = defaults.bool(forKey: "WhisperCaption.settings.useIPhoneForTranscription")
         let storedEngine = defaults.string(forKey: Keys.transcriptionEngine) ?? ""
         self.transcriptionEngine = TranscriptionEngineKind(rawValue: storedEngine) ?? .whisper
 
