@@ -392,6 +392,31 @@ final class CaptionStream {
         preloadWhisperIfNeeded()
     }
 
+    /// Immediate stop: close capture first, cancel pumps without flushing queued
+    /// audio, and retire the media session. No new sample may leave after this.
+    func forceStop() async {
+        guard state.isRunning || state.isBusy else { return }
+        state = .stopping
+        elapsedTask?.cancel(); elapsedTask = nil
+        bubbleSilenceTask?.cancel(); bubbleSilenceTask = nil
+        bubbleSplitter.resetAll()
+        micCapture?.stop()
+        await systemCapture?.stop()
+        micPump?.cancel(); systemPump?.cancel()
+        micPump = nil; systemPump = nil
+        micCaptionPump?.cancel(); systemCaptionPump?.cancel()
+        micCaptionPump = nil; systemCaptionPump = nil
+        discardRemoteDrafts()
+        await remote.abort("用户已立即停止采集。")
+        await micEngine?.close()
+        await systemEngine?.close()
+        micEngine = nil; systemEngine = nil
+        micCapture = nil; systemCapture = nil
+        startedAt = nil
+        state = .idle
+        log.info("caption stream force-stopped")
+    }
+
     /// Saves the current session to history and starts a fresh one.
     /// Pre-creates the session folder so it shows up in the picker even
     /// if the user never adds a caption.

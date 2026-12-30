@@ -29,6 +29,10 @@ enum ChatExporter {
 
     private static let log = Log.ChatHistoryStore
 
+    /// Original-only keeps the legacy transcript. Bilingual adds the verified
+    /// translation once per final bubble and never exports drafts.
+    enum Mode: String { case original, bilingual }
+
     // MARK: - Public API
 
     /// Material for one session — the session record plus the image store
@@ -40,26 +44,26 @@ enum ChatExporter {
 
     /// Bundles the given session into a temporary ZIP, then copies the ZIP
     /// to `destination`. Overwrites if `destination` already exists.
-    static func export(_ payload: Payload, to destination: URL) throws {
+    static func export(_ payload: Payload, to destination: URL, mode: Mode = .original) throws {
         let temp = try makeStagingDirectory(sessionID: payload.session.id)
         defer { try? FileManager.default.removeItem(at: temp.root) }
 
-        try writeMarkdown(payload.session, to: temp.markdownURL)
+        try writeMarkdown(payload.session, mode: mode, to: temp.markdownURL)
         try writeMedia(payload.session, imageStore: payload.imageStore, to: temp.mediaURL)
         try zipFolder(temp.bundle, to: destination)
-        log.info("exported chat \(payload.session.id, privacy: .public) → \(destination.path, privacy: .public)")
+        log.info("exported chat \(payload.session.id, privacy: .public) in \(mode.rawValue, privacy: .public) mode")
     }
 
     /// Best-effort batch export. Each session is bundled separately and
     /// written into `directory` as `<session-id>.zip`. Returns the list of
     /// URLs that succeeded.
     @discardableResult
-    static func exportAll(_ payloads: [Payload], into directory: URL) -> [URL] {
+    static func exportAll(_ payloads: [Payload], into directory: URL, mode: Mode = .original) -> [URL] {
         var written: [URL] = []
         for payload in payloads {
             let dest = directory.appendingPathComponent("\(payload.session.id).zip")
             do {
-                try export(payload, to: dest)
+                try export(payload, to: dest, mode: mode)
                 written.append(dest)
             } catch {
                 log.error("failed to export \(payload.session.id, privacy: .public): \(String(describing: error), privacy: .public)")
@@ -74,17 +78,17 @@ enum ChatExporter {
     /// archive(s), reveal the result in Finder when done. Designed to be
     /// fired from a SwiftUI Button — does its own NSSavePanel / NSOpenPanel
     /// modal.
-    static func run(payloads: [Payload]) {
+    static func run(payloads: [Payload], mode: Mode = .original) {
         guard !payloads.isEmpty else { return }
 
         if payloads.count == 1, let payload = payloads.first {
-            promptSingle(payload: payload)
+            promptSingle(payload: payload, mode: mode)
         } else {
-            promptBatch(payloads: payloads)
+            promptBatch(payloads: payloads, mode: mode)
         }
     }
 
-    private static func promptSingle(payload: Payload) {
+    private static func promptSingle(payload: Payload, mode: Mode) {
         let panel = NSSavePanel()
         panel.title = "Save Chat"
         panel.nameFieldStringValue = "\(payload.session.id).zip"
@@ -93,14 +97,14 @@ enum ChatExporter {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            try export(payload, to: url)
+            try export(payload, to: url, mode: mode)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } catch {
             presentError(error, sessionID: payload.session.id)
         }
     }
 
-    private static func promptBatch(payloads: [Payload]) {
+    private static func promptBatch(payloads: [Payload], mode: Mode) {
         let panel = NSOpenPanel()
         panel.title = "Save Chats"
         panel.message = "Choose a folder — one ZIP per chat will be written into it."
@@ -110,7 +114,7 @@ enum ChatExporter {
         panel.prompt = "Save Here"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
 
-        let written = exportAll(payloads, into: dir)
+        let written = exportAll(payloads, into: dir, mode: mode)
         if let first = written.first {
             NSWorkspace.shared.activateFileViewerSelecting([first])
         }
@@ -146,13 +150,13 @@ enum ChatExporter {
 
     // MARK: - Markdown
 
-    private static func writeMarkdown(_ session: ChatSession, to url: URL) throws {
-        let md = markdown(for: session)
+    private static func writeMarkdown(_ session: ChatSession, mode: Mode, to url: URL) throws {
+        let md = markdown(for: session, mode: mode)
         try md.write(to: url, atomically: true, encoding: .utf8)
     }
 
     /// Public so unit tests / previews can render without touching disk.
-    static func markdown(for session: ChatSession) -> String {
+    static func markdown(for session: ChatSession, mode: Mode = .original) -> String {
         var out = ""
 
         // Header
@@ -164,8 +168,8 @@ enum ChatExporter {
 
         // Chronological pass — same order the UI shows captions.
         let ordered = session.captions.sorted { $0.startedAt < $1.startedAt }
-        for caption in ordered {
-            out += renderCaption(caption)
+        for caption in ordered where caption.isFinal {
+            out += renderCaption(caption, mode: mode)
             out += "\n"
         }
         return out
@@ -178,7 +182,7 @@ enum ChatExporter {
     ///
     ///     ### 14:32:11 · Screenshot
     ///     ![Snapshot · Studio Display · 12:56:43](media/<filename>.png)
-    private static func renderCaption(_ caption: Caption) -> String {
+    private static func renderCaption(_ caption: Caption, mode: Mode) -> String {
         let time = formatTime(caption.startedAt)
         let sourceLabel = sourceLabel(for: caption)
         let langSuffix: String
@@ -201,6 +205,9 @@ enum ChatExporter {
             }
         } else {
             body += escapeInline(caption.text) + "\n\n"
+            if mode == .bilingual, let translation = caption.translation, let language = caption.translationLanguage {
+                body += "> \(translationTargetLabel(language)): \(escapeInline(translation))\n\n"
+            }
         }
 
         return body
@@ -213,6 +220,14 @@ enum ChatExporter {
         switch caption.source {
         case .microphone: return "Microphone"
         case .system:     return "System audio"
+        }
+    }
+
+    private static func translationTargetLabel(_ language: Language) -> String {
+        switch language {
+        case .zh: return "简体中文译文"
+        case .en: return "English translation"
+        default: return "\(language.displayName) translation"
         }
     }
 

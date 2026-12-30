@@ -9,11 +9,25 @@ struct IPhoneSettingsCard: View {
     @State private var host = RemoteInferenceCoordinator.defaultHost
     var body: some View {
         @Bindable var store = store
-        SettingsCard(title: "iPhone recognition", footer: "English only. Your system audio and enabled Mac microphone are sent to the paired iPhone over the local network. Keep its app open and load a model there. Live drafts update before final captions; Translation also runs locally on the iPhone; the Mac displays the returned original and translation. Update both apps to 0.5.0 for live captions. Changes apply on next Start.") {
+        SettingsCard(title: "iPhone recognition", footer: "Audio is sent only to the paired iPhone on the local network. English mode keeps the v4 path and needs an .en model. 中英双向字幕 needs v5 on both ends plus a multilingual base/small model, and keeps the original target-language preference. Live drafts update before finals; translation runs locally on the iPhone. Changes apply on next Start.") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("Use iPhone for speech recognition", isOn: $store.useIPhoneForTranscription)
                     .disabled(stream.state.isRunning || stream.state.isBusy)
                 if store.useIPhoneForTranscription {
+                    Toggle("中英双向字幕", isOn: $store.bilingualSubtitlesEnabled)
+                        .disabled(stream.state.isRunning || stream.state.isBusy)
+                    if store.bilingualSubtitlesEnabled {
+                        Text("系统声音 en → 简体中文 · Mac 麦克风 zh → English。采集前会核对 v5 协商与手机多语模型；任一条件不足时停止启动，不发送 PCM。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("自动翻译系统声音", isOn: $store.autoTranslateSystem)
+                        Toggle("自动翻译麦克风", isOn: $store.autoTranslateMicrophone)
+                        Text("两路开关仍受总翻译开关控制。关闭总开关后只显示原文，可右键逐条补译；退出双向模式时恢复原目标语言偏好。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if hub.connectedName != nil, !hub.supportsBilingual {
+                            Label("已连接的手机尚未协商 v5 双向能力，请升级手机端后重新连接。", systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
                     Text(hub.status).textSelection(.enabled)
                     if hub.running { Text("Discover as: \(hub.discoveryName)").font(.caption).textSelection(.enabled) }
                     Text(hub.translationStatus).font(.caption).foregroundStyle(.secondary)

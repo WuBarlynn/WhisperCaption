@@ -104,7 +104,7 @@ final class CCHUDController {
         if let demo = demoCaptions { return demo }
 
         let system = stream.captions
-            .filter { $0.source == .system }
+            .filter { $0.source == .system && $0.imageFilename == nil }
             .sorted { $0.startedAt < $1.startedAt }
 
         if system.count <= 2 { return system }

@@ -464,6 +464,7 @@ final class CaptionTranslator {
     private func translateNextRemote() async -> Bool {
         guard let settings, let stream, settings.useIPhoneForTranscription else { return false }
         let bilingual = settings.bilingualSubtitlesEnabled
+        if !bilingual { return await translateNextRemoteLegacy(settings) }
         guard let candidate = nextRemoteCandidate(settings: settings, bilingual: bilingual) else { return true }
         let cap = candidate.caption
         remoteInFlight.insert(cap.id)
@@ -505,6 +506,50 @@ final class CaptionTranslator {
         remoteTranslated = remoteTranslated.filter { retained.contains($0.key) }
         remoteFailures = remoteFailures.filter { retained.contains($0.key) }
         unsyncedCaptionIDs = unsyncedCaptionIDs.filter { retained.contains($0) }
+        return true
+    }
+
+    /// v4/compatibility path: one target language, system-side auto translation.
+    private func translateNextRemoteLegacy(_ settings: SettingsStore) async -> Bool {
+        guard let stream else { return false }
+        let target = settings.translationTargetLanguage
+        let recent = Array(stream.captions.suffix(64))
+        let recentIDs = Set(recent.map(\.id))
+        let candidates = recent + (pendingManual.isEmpty ? [] : stream.captions.filter { pendingManual[$0.id] != nil && !recentIDs.contains($0.id) })
+        let work = candidates.filter { cap in
+            let source = pendingManual[cap.id] ?? cap.language
+            guard let source, source != target, !cap.text.isEmpty, cap.imageFilename == nil,
+                  pendingManual[cap.id] != nil || (settings.translationEnabled && cap.source == .system),
+                  cap.isFinal || cap.text.count >= Self.minInterimChars,
+                  remoteFailures[cap.id].map({ Date().timeIntervalSince($0) >= 5 }) ?? true else { return false }
+            let key = target.bcp47 + "|" + cap.text
+            return remoteTranslated[cap.id] != key && !(cap.isFinal && cap.translation != nil && cap.translationLanguage == target && pendingManual[cap.id] == nil)
+        }.sorted { a, b in
+            if (pendingManual[a.id] != nil) != (pendingManual[b.id] != nil) { return pendingManual[a.id] != nil }
+            if a.isFinal != b.isFinal { return a.isFinal }
+            return a.updatedAt > b.updatedAt
+        }
+        if let cap = work.first, let source = pendingManual[cap.id] ?? cap.language {
+            do {
+                let result = try await remoteTranslate(cap.text, source.bcp47, target.bcp47,
+                                                       cap.source == .system ? .system : .microphone, cap.id)
+                try Task.checkCancellation()
+                guard settings.useIPhoneForTranscription else { return false }
+                if settings.translationTargetLanguage == target {
+                    stream.setTranslation(result.translated, sourceText: result.original, language: target, forCaptionID: cap.id)
+                    remoteTranslated[cap.id] = target.bcp47 + "|" + result.original
+                    if stream.captions.first(where: { $0.id == cap.id })?.text == result.original {
+                        pendingManual.removeValue(forKey: cap.id)
+                    }
+                }
+            } catch {
+                if Task.isCancelled { return false }
+                remoteFailures[cap.id] = Date()
+            }
+            let retained = Set(stream.captions.suffix(64).map(\.id)).union(pendingManual.keys)
+            remoteTranslated = remoteTranslated.filter { retained.contains($0.key) }
+            remoteFailures = remoteFailures.filter { retained.contains($0.key) }
+        }
         return true
     }
 

@@ -863,7 +863,11 @@ private struct Bubble: View {
 
     @ViewBuilder
     private var contextMenuContent: some View {
-        let target = settings.translationTargetLanguage
+        let bilingual = settings.useIPhoneForTranscription && settings.bilingualSubtitlesEnabled
+        let target: Language = bilingual ? (caption.source == .system ? .zh : .en) : settings.translationTargetLanguage
+        let directionLabel = bilingual
+            ? (caption.source == .system ? "Translate to 简体中文" : "Translate to English")
+            : "Translate to (target.displayName)"
         let trimmed = caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasText = !trimmed.isEmpty
         let alreadyTranslated = caption.translation != nil
@@ -904,7 +908,7 @@ private struct Bubble: View {
         if hasText && hasAnyTranslateOption {
             if alreadyTranslated {
                 translateMenuItem(
-                    label: "Re-translate to \(target.displayName)",
+                    label: "Re-translate: \(directionLabel)",
                     systemImage: "arrow.clockwise"
                 )
                 Button {
@@ -914,7 +918,7 @@ private struct Bubble: View {
                 }
             } else {
                 translateMenuItem(
-                    label: "Translate to \(target.displayName)",
+                    label: directionLabel,
                     systemImage: "globe"
                 )
             }
