@@ -120,6 +120,7 @@ final class CaptionTranslator {
     @ObservationIgnored private var lastRemoteSource: CaptionSource?
     @ObservationIgnored private var sourceWaitingSince: [CaptionSource: Date] = [:]
     @ObservationIgnored private var consecutiveManual = 0
+    @ObservationIgnored private var lastDraftRequestAt: [UUID: Date] = [:]
     @ObservationIgnored private(set) var unsyncedCaptionIDs: Set<UUID> = []
 
     // MARK: - Configuration
@@ -329,7 +330,8 @@ final class CaptionTranslator {
             if !manual, remoteTranslated[cap.id] == target + "|" + cap.text + "|" + String(cap.revision),
                cap.isFinal, cap.translationLanguage == languageCode(target) { continue }
             if cap.isFinal { finals.append(cap) }
-            else if draftEligible(cap, bilingual: bilingual) { draft = cap }
+            else if draftEligible(cap, bilingual: bilingual),
+                    Date().timeIntervalSince(lastDraftRequestAt[cap.id] ?? .distantPast) >= 0.6 { draft = cap }
         }
         finals.sort { $0.updatedAt < $1.updatedAt }
         if finals.count > 8 { finals = Array(finals.prefix(8)) }
@@ -470,8 +472,12 @@ final class CaptionTranslator {
         remoteInFlight.insert(cap.id)
         defer { remoteInFlight.remove(cap.id) }
         let policy = policyEpoch
-        let scope: TranslationScope = cap.mediaSessionID != nil && RemoteInferenceCoordinator.shared.isActive ? .live : .history
         let target = translationTarget(for: cap, bilingual: bilingual)
+        // Drafts are translated as history repairs: the phone returns text without
+        // touching its timeline, and the Mac can show an early translation while
+        // the user is still speaking. The final still goes through live+commit.
+        let scope: TranslationScope = cap.isFinal && cap.mediaSessionID != nil && RemoteInferenceCoordinator.shared.isActive ? .live : .history
+        if !cap.isFinal { lastDraftRequestAt[cap.id] = Date() }
         let plan = batches(remotePieces(for: cap))
         var translated: [String] = []
         var failed = false
@@ -506,6 +512,7 @@ final class CaptionTranslator {
         remoteTranslated = remoteTranslated.filter { retained.contains($0.key) }
         remoteFailures = remoteFailures.filter { retained.contains($0.key) }
         unsyncedCaptionIDs = unsyncedCaptionIDs.filter { retained.contains($0) }
+        lastDraftRequestAt = lastDraftRequestAt.filter { retained.contains($0.key) }
         return true
     }
 

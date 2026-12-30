@@ -723,7 +723,8 @@ final class CaptionStream {
     func receiveEngineCaption(_ caption: Caption, remote: Bool) {
         var caption = caption
         if !remote, caption.language == .zh {
-            caption.text = ChineseTextNormalizer.simplified(caption.text)
+            let normalized = ChineseTextNormalizer.simplified(caption.text)
+            caption.text = WhisperHallucinationFilter.clean(normalized, language: "zh") ?? ""
         }
         if remote, remoteCoordinatorIsBilingual {
             receiveBilingualCaption(caption)
@@ -845,6 +846,11 @@ final class CaptionStream {
             if captions[idx].text != merged.text {
                 // A revision makes every previous translation stale in the same frame.
                 merged.translation = nil; merged.translationLanguage = nil
+            } else if merged.isFinal, merged.translation == nil {
+                // Same final text may keep a draft preview translation; the live
+                // request still re-confirms it with the phone in the background.
+                merged.translation = captions[idx].translation
+                merged.translationLanguage = captions[idx].translationLanguage
             } else if !merged.isFinal,
                       merged.translation == nil,
                       captions[idx].translation != nil {

@@ -103,12 +103,14 @@ final class CCHUDController {
     private func currentCaptions() -> [Caption] {
         if let demo = demoCaptions { return demo }
 
-        let system = stream.captions
-            .filter { $0.source == .system && $0.imageFilename == nil }
+        // Bilingual mode follows both speakers; the legacy path stays system-only.
+        let bilingual = store.useIPhoneForTranscription && store.bilingualSubtitlesEnabled
+        let pool = stream.captions
+            .filter { $0.imageFilename == nil && (bilingual || $0.source == .system) }
             .sorted { $0.startedAt < $1.startedAt }
 
-        if system.count <= 2 { return system }
-        return Array(system.suffix(2))
+        if pool.count <= 2 { return pool }
+        return Array(pool.suffix(2))
     }
 
     /// One pass of the show/hide decision. Called from observers and
