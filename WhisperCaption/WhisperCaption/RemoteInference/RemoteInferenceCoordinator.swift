@@ -20,6 +20,7 @@ import WhisperLANTransport
     private var origin = Date()
     var failure: String? { session == nil ? "iPhone session is closed." : session?.failure }
     var isActive: Bool { session != nil }
+    var isBilingual: Bool { session?.version == 5 }
     var onFailure: ((String) -> Void)?
 
     func start(microphone: Bool, bilingual: Bool = false) async throws {
@@ -35,7 +36,7 @@ import WhisperLANTransport
             let language: Language = source == .system ? .en : (next.version == 5 ? .zh : .en)
             let caption = Caption(id: value.segmentID, source: source, text: value.text, language: language, isFinal: value.isFinal,
                 startedAt: self.origin.addingTimeInterval(next.captionStartSeconds(source: source == .system ? .system : .microphone, caption: value)),
-                updatedAt: Date())
+                updatedAt: Date(), revision: value.revision, mediaSessionID: next.id, mediaStreamID: value.streamID)
             if let channel = self.channels[source], value.start.value >= channel.minimumSample,
                case .dropped = channel.continuation.yield(caption) {
                 Task { await next.cancel(reason: "Caption consumer is too slow. Stop and restart iPhone recognition.") }

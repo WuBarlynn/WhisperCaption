@@ -199,6 +199,12 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
     var updatedAt: Date
     /// File name (no path) under the session's images/ folder. Loading happens through ChatImageStore.
     var imageFilename: String?
+    /// ASR segment revision. v5 translation requests bind to this exact value.
+    var revision: Int
+    /// Phone media session that produced this caption; nil for local engines.
+    var mediaSessionID: UUID?
+    /// v5 stream ID for translation identity; nil for local engines.
+    var mediaStreamID: UInt32?
 
     /// Translated text in `translationLanguage`, or nil if not translated.
     /// Populated by `CaptionTranslator` when Translation mode is on. We
@@ -221,7 +227,10 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         updatedAt: Date = Date(),
         imageFilename: String? = nil,
         translation: String? = nil,
-        translationLanguage: Language? = nil
+        translationLanguage: Language? = nil,
+        revision: Int = 1,
+        mediaSessionID: UUID? = nil,
+        mediaStreamID: UInt32? = nil
     ) {
         self.id = id
         self.source = source
@@ -233,6 +242,9 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         self.imageFilename = imageFilename
         self.translation = translation
         self.translationLanguage = translationLanguage
+        self.revision = revision
+        self.mediaSessionID = mediaSessionID
+        self.mediaStreamID = mediaStreamID
     }
 
     // Codable: `imageFilename` is plain text, included in JSON.
@@ -240,6 +252,7 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         case id, source, text, language, isFinal, startedAt, updatedAt
         case imageFilename
         case translation, translationLanguage
+        case revision, mediaSessionID, mediaStreamID
     }
 
     init(from decoder: Decoder) throws {
@@ -255,6 +268,9 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         // decodeIfPresent so old chat JSONs (no translation fields) still load.
         self.translation         = try c.decodeIfPresent(String.self,   forKey: .translation)
         self.translationLanguage = try c.decodeIfPresent(Language.self, forKey: .translationLanguage)
+        self.revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+        self.mediaSessionID = try c.decodeIfPresent(UUID.self, forKey: .mediaSessionID)
+        self.mediaStreamID = try c.decodeIfPresent(UInt32.self, forKey: .mediaStreamID)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -269,5 +285,8 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         try c.encodeIfPresent(imageFilename,       forKey: .imageFilename)
         try c.encodeIfPresent(translation,         forKey: .translation)
         try c.encodeIfPresent(translationLanguage, forKey: .translationLanguage)
+        try c.encode(revision, forKey: .revision)
+        try c.encodeIfPresent(mediaSessionID, forKey: .mediaSessionID)
+        try c.encodeIfPresent(mediaStreamID, forKey: .mediaStreamID)
     }
 }
