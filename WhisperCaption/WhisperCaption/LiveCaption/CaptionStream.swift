@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import OSLog
+import WhisperLANCore
 
 /// Coordinator: spins up two capture sources, two `TranscriptionEngine`s,
 /// and merges their caption updates into a single observable timeline the
@@ -720,6 +721,10 @@ final class CaptionStream {
 
     /// Only remote interim text uses this draft path; original engine behavior is unchanged.
     func receiveEngineCaption(_ caption: Caption, remote: Bool) {
+        var caption = caption
+        if !remote, caption.language == .zh {
+            caption.text = ChineseTextNormalizer.simplified(caption.text)
+        }
         if remote, remoteCoordinatorIsBilingual {
             receiveBilingualCaption(caption)
             return

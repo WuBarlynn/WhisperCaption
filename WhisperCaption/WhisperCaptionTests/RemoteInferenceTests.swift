@@ -12,8 +12,17 @@ struct RemoteInferenceTests {
         let settings = SettingsStore()
         let oldPhone = settings.useIPhoneForTranscription, oldEnabled = settings.translationEnabled
         let oldTarget = settings.translationTargetLanguage
-        defer { settings.useIPhoneForTranscription = oldPhone; settings.translationEnabled = oldEnabled; settings.translationTargetLanguage = oldTarget }
+        let oldBilingual = settings.bilingualSubtitlesEnabled
+        let oldMic = settings.autoTranslateMicrophone
+        defer {
+            settings.useIPhoneForTranscription = oldPhone; settings.translationEnabled = oldEnabled
+            settings.translationTargetLanguage = oldTarget; settings.bilingualSubtitlesEnabled = oldBilingual
+            settings.autoTranslateMicrophone = oldMic
+        }
+        // This test targets the legacy v4 English path; isolate it from the user's
+        // bilingual preference persisted in UserDefaults.
         settings.useIPhoneForTranscription = true; settings.translationEnabled = true; settings.translationTargetLanguage = .zh
+        settings.bilingualSubtitlesEnabled = false
         let stream = CaptionStream()
         var draft = WhisperCaption.Caption(source: .system, text: "Old original", language: .en)
         stream.receiveEngineCaption(draft, remote: true)

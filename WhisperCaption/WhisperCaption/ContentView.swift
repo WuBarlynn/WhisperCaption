@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WhisperLANTransport
 import QuickLook
 
 /// Live caption chat — single unified feed (messenger-style).
@@ -1153,13 +1154,24 @@ private struct ErrorView: View {
 private struct BottomBar: View {
     let stream: CaptionStream
     @Environment(SettingsStore.self) private var settings
+    @ObservedObject private var hub = RemoteInferenceCoordinator.shared.hub
 
     private var engineLabel: String {
+        if settings.useIPhoneForTranscription {
+            return settings.bilingualSubtitlesEnabled ? "iPhone · 中英双向" : "iPhone · English"
+        }
         switch settings.transcriptionEngine {
         case .whisper:    return "\(settings.whisperModel.displayName.lowercased()) · on-device"
         case .deepgram:   return "Deepgram Nova-3 · cloud"
         case .elevenlabs: return "ElevenLabs Scribe v2 · cloud"
         }
+    }
+    private var showsTranslationStatus: Bool {
+        settings.useIPhoneForTranscription && settings.translationEnabled
+    }
+    private var translationStatusColor: Color {
+        let text = hub.translationStatus
+        return text.contains("不可用") || text.contains("未同步") || text.contains("待确认") ? .orange : .secondary
     }
 
     var body: some View {
@@ -1181,6 +1193,15 @@ private struct BottomBar: View {
                 AutoScrollToggle()
 
                 Spacer()
+
+                if showsTranslationStatus {
+                    Text(hub.translationStatus)
+                        .font(.caption2)
+                        .foregroundStyle(translationStatusColor)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(hub.translationStatus)
+                }
 
                 HStack(spacing: 6) {
                     Image(systemName: engineIcon)
