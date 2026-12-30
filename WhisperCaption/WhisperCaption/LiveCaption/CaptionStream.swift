@@ -145,6 +145,7 @@ final class CaptionStream {
         // mid-session doesn't half-tear-down the running pipeline.
         let usePhone = settingsStore?.useIPhoneForTranscription ?? false
         let captureMic = settingsStore?.captureMicrophone ?? true
+        let bilingual = settingsStore?.bilingualSubtitlesEnabled ?? false
         // Reset the unused side of the UI to a clean zero so the meter
         // doesn't show a stale level from a previous session.
         if !captureMic { micLevel = 0 }
@@ -218,8 +219,14 @@ final class CaptionStream {
                     await self.stop(); self.state = .error(reason)
                 }
             }
-            do { try await remote.start(microphone: captureMic) }
-            catch { state = .error("iPhone is not ready. Enable its connection, load an English model, and retry. " + error.localizedDescription); return }
+            do { try await remote.start(microphone: captureMic, bilingual: bilingual) }
+            catch {
+                let reason = remote.failure ?? error.localizedDescription
+                state = .error(bilingual
+                    ? "中英双向字幕未能启动：请确认手机已升级、两端均支持 v5，并在手机加载多语 base 或 small 模型。\(reason)"
+                    : "iPhone is not ready. Enable its connection, load an English model, and retry. " + reason)
+                return
+            }
         }
         let makeEngine: (CaptionSource) -> (any TranscriptionEngine)? = { source in
             if usePhone { return self.remote.makeEngine(source: source) }
@@ -638,9 +645,10 @@ final class CaptionStream {
             micPump = Task {
                 for await event in mic.events {
                     switch event {
-                    case .samples(let s, let rms):
+                    case .samples(let s, let rms, let hostTimeUS):
                         mic.consumeQueuedAudio(s.count)
                         self.updateMicLevel(rms)
+                        if let remote = micEngine as? RemoteWhisperEngine { await remote.noteCaptureStart(hostTimeUS: hostTimeUS) }
                         await micEngine.ingest(s)
                     case .error(let e):
                         self.flagError("Microphone error: \(e)")
@@ -659,9 +667,10 @@ final class CaptionStream {
         systemPump = Task {
             for await event in system.events {
                 switch event {
-                case .samples(let s, let rms):
+                case .samples(let s, let rms, let hostTimeUS):
                     system.consumeQueuedAudio(s.count)
                     self.updateSystemLevel(rms)
+                    if let remote = systemEngine as? RemoteWhisperEngine { await remote.noteCaptureStart(hostTimeUS: hostTimeUS) }
                     await systemEngine.ingest(s)
                 case .error(let e):
                     self.flagError("System audio error: \(e)")

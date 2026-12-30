@@ -29,10 +29,11 @@ enum SystemCaptureError: Error {
     case streamDescriptionUnavailable(OSStatus)
     case defaultOutputUnavailable(OSStatus)
     case ourProcessIDUnavailable(OSStatus)
+    case preferredOutputUnavailable
 }
 
 enum SystemCaptureEvent: Sendable {
-    case samples([Float], rms: Float)
+    case samples([Float], rms: Float, hostTimeUS: UInt64)
     case error(SystemCaptureError)
 }
 
@@ -193,8 +194,8 @@ nonisolated final class SystemCapture: @unchecked Sendable {
 
         // 5) Hook the IOProc.
         var procID: AudioDeviceIOProcID?
-        let procErr = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, ioQueue) { [weak self] _, inInputData, _, _, _ in
-            self?.handleAudioBuffer(inInputData)
+        let procErr = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, ioQueue) { [weak self] _, inInputData, inInputTime, _, _ in
+            self?.handleAudioBuffer(inInputData, hostTimeUS: Self.microseconds(inInputTime.pointee.mHostTime))
         }
         guard procErr == noErr, let procID else {
             AudioHardwareDestroyAggregateDevice(aggregateID)
@@ -281,8 +282,10 @@ nonisolated final class SystemCapture: @unchecked Sendable {
     /// otherwise the current system default. Falls back to system default on
     /// any failure to look up the pinned UID (e.g. headphones disconnected).
     private func resolveOutputUID() throws -> String {
-        if let uid = preferredOutputUID, !uid.isEmpty,
-           let _ = AudioDevices.deviceID(forUID: uid, direction: .output) {
+        if let uid = preferredOutputUID, !uid.isEmpty {
+            guard AudioDevices.deviceID(forUID: uid, direction: .output) != nil else {
+                throw SystemCaptureError.preferredOutputUnavailable
+            }
             return uid
         }
         let deviceID = try Self.defaultSystemOutputDeviceID()
@@ -403,8 +406,8 @@ nonisolated final class SystemCapture: @unchecked Sendable {
 
         // 4) Re-install IO proc on the new aggregate.
         var newProcID: AudioDeviceIOProcID?
-        let procErr = AudioDeviceCreateIOProcIDWithBlock(&newProcID, newAggregateID, ioQueue) { [weak self] _, inInputData, _, _, _ in
-            self?.handleAudioBuffer(inInputData)
+        let procErr = AudioDeviceCreateIOProcIDWithBlock(&newProcID, newAggregateID, ioQueue) { [weak self] _, inInputData, inInputTime, _, _ in
+            self?.handleAudioBuffer(inInputData, hostTimeUS: Self.microseconds(inInputTime.pointee.mHostTime))
         }
         guard procErr == noErr, let newProcID else {
             AudioHardwareDestroyAggregateDevice(newAggregateID)
@@ -427,7 +430,11 @@ nonisolated final class SystemCapture: @unchecked Sendable {
     // MARK: - Realtime IO
 
     /// Called on `ioQueue` for every audio chunk the tap delivers.
-    private func handleAudioBuffer(_ inputData: UnsafePointer<AudioBufferList>) {
+    private static func microseconds(_ hostTime: UInt64) -> UInt64 {
+        guard hostTime != 0 else { return DispatchTime.now().uptimeNanoseconds / 1000 }
+        return UInt64(max(0, AVAudioTime.seconds(forHostTime: hostTime)) * 1_000_000)
+    }
+    private func handleAudioBuffer(_ inputData: UnsafePointer<AudioBufferList>, hostTimeUS: UInt64) {
         guard let sourceFormat, let converter, let targetFormat else { return }
 
         // Wrap the incoming AudioBufferList in an AVAudioPCMBuffer (no copy).
@@ -496,7 +503,7 @@ nonisolated final class SystemCapture: @unchecked Sendable {
         if let audioBudget, !audioBudget.retain(samples.count) {
             reportOverflow(); return
         }
-        if case .dropped = continuation?.yield(.samples(samples, rms: rms)) {
+        if case .dropped = continuation?.yield(.samples(samples, rms: rms, hostTimeUS: hostTimeUS)) {
             reportOverflow()
         }
     }
