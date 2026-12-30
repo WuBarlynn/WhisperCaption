@@ -2,89 +2,148 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  draft-release:
-    name: Create draft release with changelog
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  build:
+    name: Build macOS release
+    runs-on: macos-15
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout (full history for tag walk)
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Generate changelog
-        id: changelog
+      - name: Show toolchain
         run: |
-          set -eu
+          sw_vers
+          xcodebuild -version
+          swift --version
 
-          # Find the previous tag, if any. We compare HEAD-of-tag against
-          # the closest predecessor by semver-like sort.
-          PREV_TAG="$(git tag --sort=-version:refname \
-                      | grep -vxF "${GITHUB_REF_NAME}" \
-                      | head -n 1 || true)"
+      - name: Verify shared manifest
+        run: python3 -B Tools/check_shared.py
 
-          if [ -z "$PREV_TAG" ]; then
-            echo "First tagged release; logging from initial commit."
-            LOG_RANGE=""
+      - name: Core package tests
+        run: swift test --package-path Packages/WhisperLANCore
+
+      - name: Transport package tests
+        run: swift test --package-path Packages/WhisperLANTransport
+
+      - name: Provision Local.xcconfig (ad-hoc signing)
+        run: cp WhisperCaption/Local.xcconfig.template WhisperCaption/Local.xcconfig
+
+      - name: Mac unit tests
+        run: |
+          xcodebuild test \
+            -project WhisperCaption/WhisperCaption.xcodeproj \
+            -scheme WhisperCaption \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath .build/ci-release \
+            -only-testing:WhisperCaptionTests \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build and package
+        run: python3 -B Tools/build_mac.py
+
+      - name: Package DMG (ad-hoc, unsigned/not notarized)
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c "import json; print(json.load(open('Version.json'))['preview_version'])")"
+          STAGE="dist/dmg-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R "dist/WhisperCaption.app" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          cat > "$STAGE/Read me first.txt" <<'EOF'
+          WhisperCaption is ad-hoc signed and NOT notarized. On first launch macOS will
+          block it: click Done, then open System Settings > Privacy & Security, scroll to
+          the bottom, click Open Anyway, and confirm. This build has no Apple Developer ID.
+
+          Keep the iPhone app and this Mac app on the same version. Bilingual captions
+          require v5 on both ends and a multilingual base/small model on the iPhone.
+          EOF
+          DMG="dist/WhisperCaption-${VERSION}-macOS-arm64.dmg"
+          hdiutil create -volname WhisperCaption -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          shasum -a 256 "$DMG" > "$DMG.sha256"
+          ls -lh dist/*.zip dist/*.dmg dist/*.sha256
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhisperCaption-macOS
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout version metadata
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: WhisperCaption-macOS
+          path: dist
+
+      - name: Resolve release identity
+        id: meta
+        run: |
+          VERSION="$(python3 -c "import json; print(json.load(open('Version.json'))['preview_version'])")"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "title=WhisperCaption ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "Previous tag: $PREV_TAG"
-            LOG_RANGE="${PREV_TAG}..${GITHUB_REF_NAME}"
+            echo "tag=v${VERSION}-main.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "title=WhisperCaption v${VERSION} · main build ${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
-          {
-            echo "## Changes"
-            echo
-            git log $LOG_RANGE --pretty=format:'- %s' --no-merges \
-              | grep -v -iE '^- (chore|wip|fixup|squash)' \
-              || echo "- Initial release."
-            echo
-            echo
-            echo "---"
-            echo
-            echo "### Install"
-            echo
-            echo "**From source (recommended)** — clone the repo, open \`WhisperCaption.xcodeproj\` in Xcode, hit ⌘R. Your local build is signed under your own Apple ID; macOS opens it silently."
-            echo
-            echo "**Pre-built \`.dmg\`** — download below. On first launch macOS will block with _\"Apple could not verify…\"_. Click **Done**, then go to **System Settings → Privacy & Security**, scroll to the bottom, click **Open Anyway**, confirm with Touch ID / password. macOS remembers this forever. Full instructions are inside the \`.dmg\` as **Read me first.txt**."
-            echo
-            echo "### Verify the signature"
-            echo
-            echo '```sh'
-            echo "codesign -dvvv /Applications/WhisperCaption.app 2>&1 | grep '^Authority'"
-            echo '```'
-            echo
-            echo "Authority should read \`Apple Development: albond.dev@proton.me (...)\`. Anything else means the binary was re-signed downstream and should not be trusted."
-          } > release-notes.md
-
-          echo "---"
-          cat release-notes.md
-          echo "---"
-
-      - name: Create draft GitHub Release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "WhisperCaption ${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md \
-            --draft
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          ## WhisperCaption macOS build
 
-      - name: Print follow-up instructions
-        run: |
-          cat <<EOF
+          - v4 English path preserved; v5 bilingual path requires both ends on 0.6.0.
+          - Ad-hoc signed, not notarized. See "Read me first.txt" inside the DMG.
+          - Automated tests passed in this workflow before packaging.
 
-          Draft release created: ${GITHUB_REF_NAME}
-
-          Next steps (run locally):
-            1. ./scripts/build-release.sh ${GITHUB_REF_NAME#v}
-            2. gh release upload ${GITHUB_REF_NAME} build/WhisperCaption-${GITHUB_REF_NAME#v}.dmg
-            3. gh release edit ${GITHUB_REF_NAME} --draft=false
+          **Verification**: compare the SHA-256 files with the downloaded archives.
           EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$TAG" dist/* --title "$TITLE" --notes-file release-notes.md --prerelease
+            else
+              gh release create "$TAG" dist/* --title "$TITLE" --notes-file release-notes.md
+            fi
+          fi
