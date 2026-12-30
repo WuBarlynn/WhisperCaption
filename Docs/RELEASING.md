@@ -6,7 +6,7 @@
 
 ## 自动发布（GitHub Actions）
 
-`.github/workflows/release.yml` 在以下事件运行：
+`.github/workflows/release-macos.yml` 在以下事件运行：
 
 | 事件 | 结果 |
 | --- | --- |
