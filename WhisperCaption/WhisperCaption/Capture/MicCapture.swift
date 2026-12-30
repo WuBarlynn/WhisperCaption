@@ -7,15 +7,25 @@ import OSLog
 ///
 /// Native input format is whatever the device provides (often 48 kHz Float32).
 /// We resample to 16 kHz mono Float32 on the fly via AVAudioConverter.
-enum MicCaptureError: Error {
+enum MicCaptureError: Error, LocalizedError {
     case voiceProcessingUnavailable(underlying: Error)
     case engineStartFailed(underlying: Error)
     case converterUnavailable
     case alreadyRunning
+    case deviceUnavailable
+    var errorDescription: String? {
+        switch self {
+        case .deviceUnavailable: "所选麦克风不可用或已被切换。请重新选择设备后再开始。"
+        case .engineStartFailed(let error): "麦克风启动失败：\(error.localizedDescription)"
+        case .converterUnavailable: "无法创建麦克风重采样器。"
+        case .voiceProcessingUnavailable(let error): "系统音频处理不可用：\(error.localizedDescription)"
+        case .alreadyRunning: "麦克风已在采集。"
+        }
+    }
 }
 
 enum MicCaptureEvent: Sendable {
-    case samples([Float], rms: Float)      // 16 kHz mono Float32 + RMS for VU meter
+    case samples([Float], rms: Float, hostTimeUS: UInt64) // 16 kHz mono Float32 + RMS + capture clock
     case error(MicCaptureError)
 }
 
@@ -68,23 +78,21 @@ nonisolated final class MicCapture: @unchecked Sendable {
             // Pin the input device to the user's choice if one was set.
             // If `preferredInputUID` is nil, AVAudioEngine uses the system default.
             if let uid = preferredInputUID, !uid.isEmpty {
-                if let deviceID = AudioDevices.deviceID(forUID: uid, direction: .input),
-                   let inputAU = input.audioUnit {
-                    var dev = deviceID
-                    let err = AudioUnitSetProperty(
-                        inputAU,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &dev,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
-                    )
-                    if err != noErr {
-                        log.error("could not set mic device to \(uid, privacy: .public): \(err)")
-                    } else {
-                        log.info("mic pinned to user-selected device: \(uid, privacy: .public)")
-                    }
+                guard let deviceID = AudioDevices.deviceID(forUID: uid, direction: .input),
+                      let inputAU = input.audioUnit else {
+                    throw MicCaptureError.deviceUnavailable
                 }
+                var dev = deviceID
+                let err = AudioUnitSetProperty(
+                    inputAU,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &dev,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                guard err == noErr else { throw MicCaptureError.deviceUnavailable }
+                log.info("mic pinned to user-selected device: \(uid, privacy: .public)")
             }
 
             // Voice processing on macOS 26 produces a 3-channel input that
@@ -129,13 +137,15 @@ nonisolated final class MicCapture: @unchecked Sendable {
                 onBus: 0,
                 bufferSize: 4096,
                 format: tapFormat
-            ) { [weak self] buffer, _ in
+            ) { [weak self] buffer, when in
                 tapCallCount += 1
                 if tapCallCount == 1 {
                     tapLog.info("mic TAP first call: frames=\(buffer.frameLength) format=\(buffer.format)")
                 }
                 guard let self else { return }
-                self.convertAndEmit(buffer: buffer, converter: conv, target: targetFormat, continuation: cont)
+                let host = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
+                let hostUS = UInt64(max(0, AVAudioTime.seconds(forHostTime: host)) * 1_000_000)
+                self.convertAndEmit(buffer: buffer, converter: conv, target: targetFormat, continuation: cont, hostTimeUS: hostUS)
             }
 
             // Without a node connected downstream of inputNode, AVAudioEngine
@@ -186,7 +196,8 @@ nonisolated final class MicCapture: @unchecked Sendable {
         buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
         target: AVAudioFormat,
-        continuation: AsyncStream<MicCaptureEvent>.Continuation?
+        continuation: AsyncStream<MicCaptureEvent>.Continuation?,
+        hostTimeUS: UInt64
     ) {
         let ratio = target.sampleRate / buffer.format.sampleRate
         let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 1024)
@@ -232,7 +243,7 @@ nonisolated final class MicCapture: @unchecked Sendable {
         if let audioBudget, !audioBudget.retain(samples.count) {
             reportOverflow(); return
         }
-        if case .dropped = continuation?.yield(.samples(samples, rms: rms)) {
+        if case .dropped = continuation?.yield(.samples(samples, rms: rms, hostTimeUS: hostTimeUS)) {
             reportOverflow()
         }
     }

@@ -49,6 +49,7 @@ final class MenuBarController {
     /// "Translation → Off" item. Held to flip its checkmark live when
     /// the user toggles translation from anywhere.
     @ObservationIgnored private var translationOffItem: NSMenuItem?
+    @ObservationIgnored private var immediateStopItem: NSMenuItem?
 
     /// Translation target-language items.
     @ObservationIgnored private var translationLanguageItems: [(lang: Language, item: NSMenuItem)] = []
@@ -100,6 +101,11 @@ final class MenuBarController {
         toggleItem.target = self
         toggleItem.action = #selector(toggleRecognition)
         menu.addItem(toggleItem)
+
+        let immediateStop = NSMenuItem(title: "Stop Immediately", action: #selector(stopImmediately), keyEquivalent: "")
+        immediateStop.target = self
+        menu.addItem(immediateStop)
+        immediateStopItem = immediateStop
 
         newChatItem.target = self
         newChatItem.action = #selector(newChat)
@@ -211,6 +217,8 @@ final class MenuBarController {
             guard let self, let settings = self.settings else { return }
             _ = settings.translationEnabled
             _ = settings.translationTargetLanguage
+            _ = settings.bilingualSubtitlesEnabled
+            _ = settings.useIPhoneForTranscription
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -243,6 +251,8 @@ final class MenuBarController {
         toggleItem.title = menuItemTitle(for: s)
         // Disable while busy so a double-click can't enqueue start+stop+start.
         toggleItem.isEnabled = !s.isBusy
+        immediateStopItem?.isHidden = !(s.isRunning || s.isBusy)
+        immediateStopItem?.isEnabled = s.isRunning
         newChatItem.isEnabled = !s.isBusy
 
         if let button = statusItem?.button {
@@ -264,8 +274,12 @@ final class MenuBarController {
     private func refreshTranslationItems() {
         guard let settings else { return }
         translationOffItem?.state = settings.translationEnabled ? .off : .on
+        // Bilingual captions use fixed en→zh-Hans and zh-Hans→en directions;
+        // choosing a global target must not silently override that preference.
+        let bilingual = settings.useIPhoneForTranscription && settings.bilingualSubtitlesEnabled
         for (lang, item) in translationLanguageItems {
-            item.state = (settings.translationEnabled
+            item.isEnabled = !bilingual
+            item.state = (settings.translationEnabled && !bilingual
                           && settings.translationTargetLanguage == lang) ? .on : .off
         }
     }
@@ -365,6 +379,10 @@ final class MenuBarController {
 
     @objc private func takeScreenshot() {
         screenshotAction?()
+    }
+
+    @objc private func stopImmediately() {
+        Task { await stream.forceStop() }
     }
 
     @objc private func translationOff() {

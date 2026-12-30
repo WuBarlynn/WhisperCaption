@@ -290,6 +290,18 @@ final class SettingsStore {
     var useIPhoneForTranscription: Bool {
         didSet { UserDefaults.standard.set(useIPhoneForTranscription, forKey: "WhisperCaption.settings.useIPhoneForTranscription") }
     }
+    /// Opt-in Chinese/English two-way captions. Only an authenticated v5 phone
+    /// with a multilingual model may start this mode.
+    var bilingualSubtitlesEnabled: Bool {
+        didSet { UserDefaults.standard.set(bilingualSubtitlesEnabled, forKey: Keys.bilingualSubtitlesEnabled) }
+    }
+    /// Per-direction automatic translation. The master translation switch still applies.
+    var autoTranslateSystem: Bool {
+        didSet { UserDefaults.standard.set(autoTranslateSystem, forKey: Keys.autoTranslateSystem) }
+    }
+    var autoTranslateMicrophone: Bool {
+        didSet { UserDefaults.standard.set(autoTranslateMicrophone, forKey: Keys.autoTranslateMicrophone) }
+    }
     var transcriptionEngine: TranscriptionEngineKind {
         didSet {
             UserDefaults.standard.set(transcriptionEngine.rawValue, forKey: Keys.transcriptionEngine)
@@ -617,6 +629,9 @@ final class SettingsStore {
         self.elevenLabsAPIKey = KeychainStore.read(account: Keys.elevenLabsAPIKey)
 
         self.useIPhoneForTranscription = defaults.bool(forKey: "WhisperCaption.settings.useIPhoneForTranscription")
+        self.bilingualSubtitlesEnabled = defaults.bool(forKey: Keys.bilingualSubtitlesEnabled)
+        self.autoTranslateSystem = defaults.object(forKey: Keys.autoTranslateSystem) as? Bool ?? true
+        self.autoTranslateMicrophone = defaults.object(forKey: Keys.autoTranslateMicrophone) as? Bool ?? true
         let storedEngine = defaults.string(forKey: Keys.transcriptionEngine) ?? ""
         self.transcriptionEngine = TranscriptionEngineKind(rawValue: storedEngine) ?? .whisper
 
@@ -755,6 +770,9 @@ final class SettingsStore {
         static let micBubbleColor              = "WhisperCaption.settings.micBubbleColor"
         static let systemBubbleColor           = "WhisperCaption.settings.systemBubbleColor"
         static let activeChatID                = "WhisperCaption.settings.activeChatID"
+        static let bilingualSubtitlesEnabled    = "WhisperCaption.settings.bilingualSubtitlesEnabled"
+        static let autoTranslateSystem          = "WhisperCaption.settings.autoTranslateSystem"
+        static let autoTranslateMicrophone      = "WhisperCaption.settings.autoTranslateMicrophone"
         static let translationEnabled          = "WhisperCaption.settings.translationEnabled"
         static let translationTargetLanguage   = "WhisperCaption.settings.translationTargetLanguage"
         static let appPresenceMode             = "WhisperCaption.settings.appPresenceMode"

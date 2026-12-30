@@ -145,6 +145,7 @@ final class CaptionStream {
         // mid-session doesn't half-tear-down the running pipeline.
         let usePhone = settingsStore?.useIPhoneForTranscription ?? false
         let captureMic = settingsStore?.captureMicrophone ?? true
+        let bilingual = settingsStore?.bilingualSubtitlesEnabled ?? false
         // Reset the unused side of the UI to a clean zero so the meter
         // doesn't show a stale level from a previous session.
         if !captureMic { micLevel = 0 }
@@ -218,8 +219,14 @@ final class CaptionStream {
                     await self.stop(); self.state = .error(reason)
                 }
             }
-            do { try await remote.start(microphone: captureMic) }
-            catch { state = .error("iPhone is not ready. Enable its connection, load an English model, and retry. " + error.localizedDescription); return }
+            do { try await remote.start(microphone: captureMic, bilingual: bilingual) }
+            catch {
+                let reason = remote.failure ?? error.localizedDescription
+                state = .error(bilingual
+                    ? "中英双向字幕未能启动：请确认手机已升级、两端均支持 v5，并在手机加载多语 base 或 small 模型。\(reason)"
+                    : "iPhone is not ready. Enable its connection, load an English model, and retry. " + reason)
+                return
+            }
         }
         let makeEngine: (CaptionSource) -> (any TranscriptionEngine)? = { source in
             if usePhone { return self.remote.makeEngine(source: source) }
@@ -385,6 +392,31 @@ final class CaptionStream {
         preloadWhisperIfNeeded()
     }
 
+    /// Immediate stop: close capture first, cancel pumps without flushing queued
+    /// audio, and retire the media session. No new sample may leave after this.
+    func forceStop() async {
+        guard state.isRunning || state.isBusy else { return }
+        state = .stopping
+        elapsedTask?.cancel(); elapsedTask = nil
+        bubbleSilenceTask?.cancel(); bubbleSilenceTask = nil
+        bubbleSplitter.resetAll()
+        micCapture?.stop()
+        await systemCapture?.stop()
+        micPump?.cancel(); systemPump?.cancel()
+        micPump = nil; systemPump = nil
+        micCaptionPump?.cancel(); systemCaptionPump?.cancel()
+        micCaptionPump = nil; systemCaptionPump = nil
+        discardRemoteDrafts()
+        await remote.abort("用户已立即停止采集。")
+        await micEngine?.close()
+        await systemEngine?.close()
+        micEngine = nil; systemEngine = nil
+        micCapture = nil; systemCapture = nil
+        startedAt = nil
+        state = .idle
+        log.info("caption stream force-stopped")
+    }
+
     /// Saves the current session to history and starts a fresh one.
     /// Pre-creates the session folder so it shows up in the picker even
     /// if the user never adds a caption.
@@ -432,8 +464,11 @@ final class CaptionStream {
     /// punctuation mark in the conversation gives a clean
     /// "before / image / after" timeline.
     func appendScreenshot(pngData: Data, label: String) {
-        discardRemoteDrafts()
-        finalizeLiveBubbles()
+        let bilingual = remote.isBilingual
+        if !bilingual {
+            discardRemoteDrafts()
+            finalizeLiveBubbles()
+        }
 
         // Tell the running engines to drop their pending-audio buffer
         // and reset the current phrase. Why: the cloud engines keep a
@@ -446,11 +481,9 @@ final class CaptionStream {
         // a clean phrase from this point. The mic engine gets the same
         // treatment for symmetry (and because the user could conceivably
         // be speaking while the screenshot is taken).
-        if let mic = micEngine {
-            Task { await mic.reset() }
-        }
-        if let sys = systemEngine {
-            Task { await sys.reset() }
+        if !bilingual {
+            if let mic = micEngine { Task { await mic.reset() } }
+            if let sys = systemEngine { Task { await sys.reset() } }
         }
 
         var filename: String?
@@ -506,9 +539,12 @@ final class CaptionStream {
     /// reflects the OLD source text and is now misaligned with what
     /// the user sees. Drop it; CaptionTranslator will pick the bubble
     /// up again on its next poll, with the new source text.
-    func setTranslation(_ text: String, sourceText: String, language: Language, forCaptionID id: UUID) {
+    func setTranslation(_ text: String, sourceText: String, language: Language, forCaptionID id: UUID,
+                        revision: Int? = nil, mediaSessionID: UUID? = nil) {
         guard let idx = captions.firstIndex(where: { $0.id == id }) else { return }
-        guard captions[idx].text == sourceText else { return }
+        guard captions[idx].text == sourceText,
+              revision == nil || captions[idx].revision == revision,
+              mediaSessionID == nil || captions[idx].mediaSessionID == mediaSessionID else { return }
         captions[idx].translation = text
         captions[idx].translationLanguage = language
         markDirty()
@@ -638,9 +674,10 @@ final class CaptionStream {
             micPump = Task {
                 for await event in mic.events {
                     switch event {
-                    case .samples(let s, let rms):
+                    case .samples(let s, let rms, let hostTimeUS):
                         mic.consumeQueuedAudio(s.count)
                         self.updateMicLevel(rms)
+                        if let remote = micEngine as? RemoteWhisperEngine { await remote.noteCaptureStart(hostTimeUS: hostTimeUS) }
                         await micEngine.ingest(s)
                     case .error(let e):
                         self.flagError("Microphone error: \(e)")
@@ -659,9 +696,10 @@ final class CaptionStream {
         systemPump = Task {
             for await event in system.events {
                 switch event {
-                case .samples(let s, let rms):
+                case .samples(let s, let rms, let hostTimeUS):
                     system.consumeQueuedAudio(s.count)
                     self.updateSystemLevel(rms)
+                    if let remote = systemEngine as? RemoteWhisperEngine { await remote.noteCaptureStart(hostTimeUS: hostTimeUS) }
                     await systemEngine.ingest(s)
                 case .error(let e):
                     self.flagError("System audio error: \(e)")
@@ -682,6 +720,10 @@ final class CaptionStream {
 
     /// Only remote interim text uses this draft path; original engine behavior is unchanged.
     func receiveEngineCaption(_ caption: Caption, remote: Bool) {
+        if remote, remoteCoordinatorIsBilingual {
+            receiveBilingualCaption(caption)
+            return
+        }
         if remote {
             if suppressedRemoteDrafts[caption.source] == caption.id { return }
             suppressedRemoteDrafts[caption.source] = nil
@@ -699,6 +741,32 @@ final class CaptionStream {
             }
         }
         for output in bubbleSplitter.process(caption, config: currentSplitterConfig()) { applyCaption(output) }
+    }
+
+    private var remoteCoordinatorIsBilingual: Bool { remote.isBilingual }
+
+    /// v5 keeps one ASR segment per bubble so segment/revision/byte spans stay exact.
+    /// No splitter merge or split is allowed to rewrite translation identity.
+    private func receiveBilingualCaption(_ caption: Caption) {
+        if suppressedRemoteDrafts[caption.source] == caption.id { return }
+        suppressedRemoteDrafts[caption.source] = nil
+        let trimmed = caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if caption.isFinal {
+            if let draft = remoteDrafts.removeValue(forKey: caption.source), draft != caption.id {
+                captions.removeAll { $0.id == draft }
+            }
+            if trimmed.isEmpty {
+                captions.removeAll { $0.id == caption.id }; markDirty(); return
+            }
+            applyCaption(caption)
+        } else {
+            if let old = remoteDrafts[caption.source], old != caption.id {
+                captions.removeAll { $0.id == old }
+            }
+            remoteDrafts[caption.source] = caption.id
+            if trimmed.isEmpty { captions.removeAll { $0.id == caption.id }; markDirty() }
+            else { applyCaption(caption) }
+        }
     }
 
     func discardRemoteDraft(source: CaptionSource) {
@@ -769,9 +837,12 @@ final class CaptionStream {
             // clearing the translation on the final emit we let
             // `CaptionTranslator` re-translate against the
             // authoritative final text.
-            if !merged.isFinal,
-               merged.translation == nil,
-               captions[idx].translation != nil {
+            if captions[idx].text != merged.text {
+                // A revision makes every previous translation stale in the same frame.
+                merged.translation = nil; merged.translationLanguage = nil
+            } else if !merged.isFinal,
+                      merged.translation == nil,
+                      captions[idx].translation != nil {
                 merged.translation         = captions[idx].translation
                 merged.translationLanguage = captions[idx].translationLanguage
             }

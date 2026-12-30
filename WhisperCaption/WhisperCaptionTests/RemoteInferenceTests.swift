@@ -69,7 +69,7 @@ struct RemoteInferenceTests {
         defer { phone.disconnect(); hub.stop() }
         phone.reserveModel = { "base.en" }
         phone.releaseModel = {}
-        phone.transcribeAudio = { $0.first! > 0 ? "System original sentence." : "Microphone original sentence." }
+        phone.transcribeAudio = { _, samples in samples.first! > 0 ? "System original sentence." : "Microphone original sentence." }
         hub.start(host: "127.0.0.1", port: 0); try await until { hub.running }
         hub.beginPairing(); phone.pair(using: hub.pairingText, name: "Adapter fixture")
         try await until { hub.pendingName != nil }; await hub.approve(); try await until { phone.connected }
@@ -115,7 +115,7 @@ struct RemoteInferenceTests {
         defer { phone.disconnect(); hub.stop() }
         phone.livePreview = true; phone.reserveModel = { "base.en" }; phone.releaseModel = {}
         var calls = 0
-        phone.transcribeAudio = { _ in calls += 1; return calls == 1 ? "I scream" : "Ice cream is ready." }
+        phone.transcribeAudio = { _, _ in calls += 1; return calls == 1 ? "I scream" : "Ice cream is ready." }
         hub.start(host: "127.0.0.1", port: 0); try await until { hub.running }
         hub.beginPairing(); phone.pair(using: hub.pairingText, name: "Live adapter")
         try await until { hub.pendingName != nil }; await hub.approve(); try await until { phone.connected }

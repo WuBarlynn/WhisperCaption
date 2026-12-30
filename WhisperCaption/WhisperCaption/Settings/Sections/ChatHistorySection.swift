@@ -104,13 +104,22 @@ struct ChatHistorySection: View {
 
             if !selectedIDs.isEmpty {
                 Button {
-                    exportSelected()
+                    exportSelected(mode: .original)
                 } label: {
                     Label("Export (\(selectedIDs.count))", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Save the selected chat to a ZIP containing chat.md and a media/ folder with the screenshots.")
+                .help("Save originals only. Screenshot files are included only when present.")
+
+                Button {
+                    exportSelected(mode: .bilingual)
+                } label: {
+                    Label("Bilingual", systemImage: "character.bubble")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Save originals plus each verified translation exactly once.")
 
                 Button(role: .destructive) {
                     pendingDeleteIDs = selectedIDs
@@ -335,7 +344,7 @@ struct ChatHistorySection: View {
     }
 
     /// Bundle each currently-selected chat into a ZIP.
-    private func exportSelected() {
+    private func exportSelected(mode: ChatExporter.Mode) {
         guard !selectedIDs.isEmpty else { return }
 
         var payloads: [ChatExporter.Payload] = []
@@ -350,7 +359,7 @@ struct ChatHistorySection: View {
                 payloads.append(.init(session: session, imageStore: imageStore))
             }
         }
-        ChatExporter.run(payloads: payloads)
+        ChatExporter.run(payloads: payloads, mode: mode)
     }
 
     private func confirmDelete(ids: Set<String>) {
